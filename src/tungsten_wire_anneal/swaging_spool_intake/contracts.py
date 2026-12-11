@@ -40,6 +40,7 @@ class RawSpoolTelemetry:
     elongation_pct: float
     is_leader_wire: bool = False
     weight: float = 1.0
+    is_empty_spool: bool = False
 
     def canonical_key(self) -> SpoolKey:
         return (self.furnace_bell, self.spool_id, self.pass_seq)
@@ -61,6 +62,7 @@ class RawSpoolTelemetry:
             elongation_pct=float(payload["elongation_pct"]),
             is_leader_wire=bool(payload.get("is_leader_wire", False)),
             weight=float(payload.get("weight", 1.0)),
+            is_empty_spool=bool(payload.get("is_empty_spool", False)),
         )
 
 
@@ -105,6 +107,7 @@ class IntakeBatchResult:
     future_dropped_count: int
     non_finite_dropped_count: int
     duplicate_dropped_count: int
+    empty_spool_count: int
     payload_digest: str
 
 

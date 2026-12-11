@@ -28,11 +28,17 @@ ductility_shift_norm                 │
 anneal_grad_step  brittle_drift_gate │
      └──────────┬───────┘            │
                 ▼                    ▼
-             wire_parity_bench  ◄────┘
+        furnace_batch  ──────────► wire_parity_bench
+   (resumable shards / planner /
+    per-furnace parity coordinator)
                       │
                       ▼
        pipeline.py -> http_api.py / cli.py
 ```
+
+`furnace_batch` sits above the numerical modules and reuses the orchestrator's
+WAL ledger, normalizer, reducer, stepper, and drift gate; it owns only
+ephemeral upload-session staging and the deterministic planning decision.
 
 ## 3. Core Engineering Mechanisms
 
@@ -62,6 +68,14 @@ anneal_grad_step  brittle_drift_gate │
 - Configured with `PRAGMA journal_mode=WAL`, `PRAGMA synchronous=NORMAL`, and `BEGIN IMMEDIATE` write transactions.
 - Optimistic concurrency checks `expected_generation` on every commit, retraction, and rollback.
 - Idempotency checks `batch_key` against `payload_digest`: identical replays return the persisted receipt without side effects; mutated payloads under an existing `batch_key` raise a conflict error.
+
+### 3.6 Resumable Shards and System-Decided Multi-Furnace Batching (`furnace_batch`)
+- **Session protocol**: `ResumableSpoolUploadService` stores numbered shards in a thread-safe session map. Each shard is validated row-by-row through `SpoolIntakeService.validate_record` (cheap guards + canonical accepted digest); the authoritative canonical ingest, cross-shard dedup, and per-bell anchoring happen once at finalize, so shard order and upload concurrency cannot change the result. Identical `(shard_id, digest)` replays return the original receipt; reused ids with changed payloads raise `ShardConflictError`.
+- **Empty-axis guard**: a shard with zero accepted rows is flagged `empty`/`accounted=False`; the session status exposes `empty_shard_ids`, and an all-empty finalize produces no assembly and no ledger write.
+- **Per-bell numerical isolation**: `DuctilityShiftNormalizer.fit_and_transform_per_bell` fits the trimmed midpoint/scale anchors on each bell's complete cohort and transforms that cohort only. The orchestrator commit path uses it, so mixing a coarse and an ultra-fine bell in one planned group leaves every bell's coordinates and prediction identical to its standalone run.
+- **Single-pass commit**: the coordinator retains each assembly's canonical `NormalizedSpool` tuple and compensated `BellFoldState`; group aggregates are finalized by merging those states (`merge_bell_state`/`finalize_states`), and `AnnealOrchestrator.commit_assembled_group` runs drift/gradient/WAL persistence without re-ingesting or re-folding. This keeps the new flow's latency and tracemalloc peak at the existing benchmark envelope in streaming one-furnace waves.
+- **Planner with basis and no barrier**: `FurnaceBatchPlanner` sorts ready loads deterministically, clusters them by `(cutoff_ts, thermal_profile, wire_class, temperature band)`, packs them under furnace/record caps (a furnace is never split), and emits stable reason codes plus measured values for every group and decision. Open/unfinished sessions become `deferred` decisions; `dispatch_ready` commits currently ready groups immediately, so completed furnaces never wait for slow ones.
+- **Parity proof**: `FurnaceBatchCoordinator.verify_furnace_parity` runs the interruption/resume/concurrency story and compares assembly digests and weight-state predictions against fresh-service direct whole-furnace oracles with identical weights; the same scenario is wired into `WireParityBenchService.run_fault_replay` as `cross_furnace_prediction_isolation` and `resumable_shard_whole_furnace_parity`.
 
 ## 4. Phase-2 Extension Hooks
 

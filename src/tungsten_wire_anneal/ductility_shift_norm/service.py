@@ -228,6 +228,55 @@ class DuctilityShiftNormalizer:
             bell_anchors=bell_anchors,
         )
 
+    def fit_and_transform_per_bell(
+        self,
+        records: Sequence[CleanedSpoolRecord],
+        version_id: int | None = None,
+        cohort_prefix: str = "bell:",
+    ) -> NormBatchOutput:
+        """Normalizes every bell cohort with its OWN trimmed midpoint anchors.
+
+        Unlike :meth:`fit_and_transform`, the coordinates fed to folding and
+        prediction are computed from per-furnace anchors only.  Adding another
+        furnace (for example an ultra-fine wire bell) to the same committed
+        batch therefore cannot shift a coarse-wire bell's normalized features
+        or its elongation prediction; each bell is numerically identical to a
+        standalone whole-furnace run.  A global anchor set is still fitted for
+        interface compatibility and observability, but is not used for the
+        returned spools.
+        """
+        ver = self._active_version if version_id is None else version_id
+        self._active_version = ver
+
+        grouped: dict[str, list[CleanedSpoolRecord]] = {}
+        for rec in records:
+            grouped.setdefault(rec.furnace_bell, []).append(rec)
+
+        bell_anchors: dict[str, ShiftAnchorSet] = {}
+        normalized_chunks: list[tuple[NormalizedSpool, ...]] = []
+        for bell_id in sorted(grouped.keys()):
+            group = tuple(sorted(grouped[bell_id], key=lambda r: r.canonical_key()))
+            anchors = self.fit_anchors(
+                group,
+                cohort_id=f"{cohort_prefix}{bell_id}",
+                version_id=ver,
+            )
+            bell_anchors[bell_id] = anchors
+            normalized_chunks.append(self.transform(group, anchors))
+
+        spools = tuple(
+            sorted(
+                (spool for chunk in normalized_chunks for spool in chunk),
+                key=lambda s: s.canonical_key(),
+            )
+        )
+        global_anchors = self.fit_anchors(records, cohort_id="global", version_id=ver)
+        return NormBatchOutput(
+            anchor_set=global_anchors,
+            spools=spools,
+            bell_anchors=bell_anchors,
+        )
+
     def get_cached_summary(self) -> dict[str, Any]:
         """Returns a deterministic dictionary of cached anchor metadata."""
         return {

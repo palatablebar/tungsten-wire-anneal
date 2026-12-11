@@ -42,6 +42,8 @@ class SpoolIntakeService:
         """Validates a single telemetry row against causal, mask, and finite guards."""
         if raw.is_leader_wire:
             return None, "leader_wire_masked"
+        if getattr(raw, "is_empty_spool", False):
+            return None, "empty_spool_masked"
         if not raw.furnace_bell.strip() or not raw.spool_id.strip():
             return None, "missing_identifier"
         if raw.pass_seq < 0:
@@ -78,7 +80,7 @@ class SpoolIntakeService:
         """Cleans, deduplicates, and canonically sorts raw spool records."""
         rejections: list[IntakeRejection] = []
         valid: list[CleanedSpoolRecord] = []
-        leader_cnt = future_cnt = non_finite_cnt = dup_cnt = 0
+        leader_cnt = future_cnt = non_finite_cnt = dup_cnt = empty_spool_cnt = 0
 
         for raw in records:
             hint = f"{raw.furnace_bell}:{raw.spool_id}:{raw.pass_seq}"
@@ -88,6 +90,8 @@ class SpoolIntakeService:
                 rejections.append(IntakeRejection(key_hint=hint, reason=err))
                 if err == "leader_wire_masked":
                     leader_cnt += 1
+                elif err == "empty_spool_masked":
+                    empty_spool_cnt += 1
                 elif err == "future_cycle_cutoff":
                     future_cnt += 1
                 elif err in ("non_finite_value", "non_positive_weight"):
@@ -116,6 +120,7 @@ class SpoolIntakeService:
             future_dropped_count=future_cnt,
             non_finite_dropped_count=non_finite_cnt,
             duplicate_dropped_count=dup_cnt,
+            empty_spool_count=empty_spool_cnt,
             payload_digest=self.compute_canonical_digest(deduped),
         )
 

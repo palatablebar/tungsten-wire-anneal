@@ -28,5 +28,19 @@
     "dewpoint_alarm_c": -35.0,
     "softmax_temperature": 1.0,
     "drift_alert_threshold": 0.45
+  },
+  "batch_coordination": {
+    "num_shards": 4,
+    "max_group_furnaces": 4,
+    "max_group_records": 4000,
+    "temp_band_c": 25.0,
+    "dewpoint_band_c": 12.0,
+    "ultra_fine_reduction_min": 26.0,
+    "ultra_fine_tension_min": 60.0,
+    "fine_reduction_min": 21.0,
+    "fine_tension_min": 48.0,
+    "coarse_reduction_max": 21.0,
+    "coarse_tension_max": 48.0,
+    "max_commit_retries": 3
   }
 }

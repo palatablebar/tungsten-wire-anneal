@@ -41,6 +41,12 @@ Canonical sort key: `(furnace_bell, spool_id, pass_seq)`.
    - Wipe uncommitted staged gradients and restore weights/velocity/step in `anneal_grad_step`,
    - Restore drift baseline and clear post-`V` quarantine flags in `brittle_drift_gate`.
 10. **Bounded Memory Complexity**: Processing `N` records in streaming micro-batches MUST keep `tracemalloc` peak memory bounded linearly with batch/state size rather than quadratic blowup.
+11. **Resumable Concurrent Shard Upload**: An upload session MUST accept numbered shards in arbitrary arrival order from concurrent callers. `GET` session status MUST report exactly the received and missing shard ids; re-uploading an identical `(shard_id, payload_digest)` MUST return the original receipt with `replayed=True`; reusing a `shard_id` with a different digest MUST raise `ShardConflictError` (HTTP `409`); finalizing with missing shards MUST raise `UploadSessionIncompleteError` unless `force=True`.
+12. **Shard-to-Whole-Furnace Parity**: Assembling all shards of a furnace session (any order, concurrency, or resume pattern) and posting the result MUST yield identical per-bell normalized coordinate strings, fold digests, summaries, and model predictions (maximum absolute difference `0.0`) to a single direct whole-furnace ingestion with the same `cutoff_ts` and model weights.
+13. **Per-Furnace Numerical Isolation**: Normalization anchors for a furnace bell MUST be fitted from that bell's complete accepted cohort only. Adding any other furnace (e.g. an ultra-fine-wire bell) to the same planned batch MUST NOT change another bell's normalized features, fold summary, or prediction versus its standalone calculation.
+14. **Empty-Shard Accounting Guard**: A shard with zero accepted records (empty payload, leader-wire/empty-spool padding, or exclusively rejected rows) MUST be stored for resume bookkeeping with `accounted=False` and MUST NOT create a ledger commit, version, or aggregate entry. A session consisting only of such shards finalizes `accounted=false` with zero ledger writes.
+15. **Planner Basis and No Barrier**: The system planner MUST deterministically decide which ready furnace loads share a batch and emit non-empty rationale with the compatibility evidence (wire class, watermark/profile, thermal/dewpoint bands, capacity). Unfinished sessions MUST be recorded as `deferred` and MUST NOT delay committing already-complete furnaces; a furnace load MUST NOT be split across groups.
+16. **Batch Performance Baseline**: The resumable multi-furnace flow at large `N` MUST keep batch P95 latency and `tracemalloc` peak memory within the existing `wire_parity_bench` baseline envelope for equivalent per-dispatch record counts (reported as `p95_*_ms` and `peak_ratio_vs_baseline`).
 
 ## 3. HTTP Contract Summary
 
@@ -50,6 +56,13 @@ Canonical sort key: `(furnace_bell, spool_id, pass_seq)`.
 - `GET /api/v1/spools/ledger` -> `200 OK` JSON snapshot of active version, commits, retractions
 - `POST /api/v1/spools/rollback` -> `200 OK` (or `400`/`404`/`409`)
 - `POST /api/v1/spools/parity` -> `200 OK` JSON six-mode parity audit report
+- `POST /api/v1/uploads/sessions` -> `200 OK` upload session status (resume checkpoint)
+- `GET /api/v1/uploads/sessions/{session_id}` -> `200 OK` status with `received_shards`/`missing_shards`
+- `POST /api/v1/uploads/sessions/{session_id}/shards` -> `200 OK` shard receipt (`replayed`/`empty`/`accounted`); `409` on shard digest conflict or finalized session; `404` unknown session
+- `POST /api/v1/uploads/sessions/{session_id}/finalize` -> `200 OK` `SessionAssemblyReport`; `409` if shards missing and `force` not set
+- `POST /api/v1/batches/plan` -> `200 OK` deterministic `BatchPlan` with groups, decisions, and rationale
+- `POST /api/v1/batches/commit` -> `200 OK` `BatchCommitReport` with per-group receipts and per-furnace parity checks
+- `POST /api/v1/furnace-batch/verify` -> `200 OK` end-to-end resume/shard vs direct parity report
 
 ## 4. Phase-2 Evolution Boundaries
 

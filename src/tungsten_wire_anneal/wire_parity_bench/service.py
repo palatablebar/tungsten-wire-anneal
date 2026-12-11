@@ -173,7 +173,83 @@ class WireParityBenchService:
 
         ext = drift.compute_shifted_bell_weights({"bell-A1": 1000.0, "bell-A2": -1000.0, "bell-B1": 999.5})
         checks.append(FaultCheckOutcome("extreme_logit_stability", all(math.isfinite(v) for v in ext.values()) and abs(sum(ext.values()) - 1.0) <= 1e-9, f"sum={sum(ext.values()):.12f}"))
+
+        # Cross-furnace isolation: mixing an ultra-fine bell into a coarse batch
+        # must not move the coarse bell's per-bell normalized coordinates.
+        iso_ok, iso_detail = self._cross_furnace_isolation_check(ts)
+        checks.append(FaultCheckOutcome("cross_furnace_prediction_isolation", iso_ok, iso_detail))
+
+        # Resumable out-of-order shard upload + multi-furnace planning must
+        # reproduce every furnace's direct whole-furnace prediction exactly.
+        resume_ok, resume_detail = self._resumable_shard_batch_check(ts)
+        checks.append(FaultCheckOutcome("resumable_shard_whole_furnace_parity", resume_ok, resume_detail))
+
         return FaultReplayReport(all(c.passed for c in checks), parity, tuple(checks))
+
+    @staticmethod
+    def _cross_furnace_isolation_check(ts: int) -> tuple[bool, str]:
+        """Coarse-only per-bell normalization vs coarse+ultra mixed group path."""
+        from tungsten_wire_anneal.furnace_batch.flow import generate_class_furnace_load
+
+        intake = SpoolIntakeService()
+        coarse_raw = generate_class_furnace_load("bell-coarse-A", "coarse", 12, ts, seed=3101)
+        ultra_raw = generate_class_furnace_load("bell-ultra-B", "ultra_fine", 12, ts, seed=3202)
+        coarse_clean = intake.ingest(coarse_raw, cutoff_ts=ts).accepted
+
+        coarse_only = DuctilityShiftNormalizer().fit_and_transform(coarse_clean)
+        mixed_clean = intake.ingest(coarse_raw + ultra_raw, cutoff_ts=ts).accepted
+        mixed = DuctilityShiftNormalizer().fit_and_transform_per_bell(mixed_clean)
+        coarse_mixed = [s for s in mixed.spools if s.furnace_bell == "bell-coarse-A"]
+
+        dec_mismatches = sum(
+            1 for sa, sb in zip(coarse_only.spools, coarse_mixed)
+            if sa.norm_features_dec != sb.norm_features_dec
+        )
+        float_diff = max(
+            max(abs(a - b) for a, b in zip(sa.norm_features, sb.norm_features))
+            for sa, sb in zip(coarse_only.spools, coarse_mixed)
+        )
+        reducer = BellFurnaceReducer()
+        digest_alone = reducer.fold(coarse_only.spools).bell_summaries["bell-coarse-A"].to_dict()
+        digest_mixed = reducer.fold(coarse_mixed).bell_summaries["bell-coarse-A"].to_dict()
+        ok = dec_mismatches == 0 and float_diff == 0.0 and digest_alone == digest_mixed
+        return ok, f"dec_str_mismatches={dec_mismatches} float_diff={float_diff:.3e} summary_equal={digest_alone == digest_mixed}"
+
+    @staticmethod
+    def _resumable_shard_batch_check(ts: int) -> tuple[bool, str]:
+        """Drives the coordinator resume/plan/commit parity scenario compactly."""
+        from tungsten_wire_anneal.furnace_batch.contracts import FurnaceSpec
+        from tungsten_wire_anneal.furnace_batch.coordinator import FurnaceBatchCoordinator
+        from tungsten_wire_anneal.furnace_batch.flow import generate_class_furnace_load
+        from tungsten_wire_anneal.pipeline import AnnealOrchestrator, PipelineConfig
+
+        orch = AnnealOrchestrator(PipelineConfig(db_path=":memory:"))
+        try:
+            coord = FurnaceBatchCoordinator(orch)
+            specs = [
+                FurnaceSpec(
+                    furnace_bell="bell-coarse-A",
+                    records=tuple(generate_class_furnace_load("bell-coarse-A", "coarse", 10, ts, seed=4101)),
+                    load_id="fault-coarse",
+                    wire_class="coarse",
+                ),
+                FurnaceSpec(
+                    furnace_bell="bell-ultra-B",
+                    records=tuple(generate_class_furnace_load("bell-ultra-B", "ultra_fine", 10, ts, seed=4202)),
+                    load_id="fault-ultra",
+                    wire_class="ultra_fine",
+                ),
+            ]
+            report = coord.verify_furnace_parity(
+                specs, ts, shard_count=3, concurrent_uploads=True, interrupt=True, commit=True
+            )
+            return report.passed, (
+                f"passed={report.passed} checks={len(report.checks)} "
+                f"max_pred_diff={max(c.max_prediction_diff for c in report.checks)} "
+                f"plan_groups={len(report.plan['groups'] if report.plan else [])}"
+            )
+        finally:
+            orch.close()
 
     def run_benchmark(self, items: int = 360, batches: int = 8, db_path: str = ":memory:") -> BenchMetrics:
         """Measures throughput, P95 batch latency, and tracemalloc peak memory."""
